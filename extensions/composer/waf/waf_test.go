@@ -7,6 +7,7 @@ package waf
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"io"
 	"maps"
@@ -1028,6 +1029,167 @@ func Test_BlockRequest(t *testing.T) {
 
 		p.blockRequest(interruption, ctypes.PhaseResponseBody, "waf_response_body_blocked")
 	})
+}
+
+// newGRPCTestHandle returns a mock handle that allows the metrics and metadata of a transaction, so
+// that the gRPC tests only check the local reply.
+func newGRPCTestHandle(ctrl *gomock.Controller) *mocks.MockHttpFilterHandle {
+	h := newPluginHandleWithoutPerRouteConfig(ctrl)
+	h.EXPECT().IncrementCounterValue(gomock.Any(), gomock.Any(), gomock.Any()).Return(shared.MetricsSuccess).AnyTimes()
+	h.EXPECT().IncrementCounterValue(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(shared.MetricsSuccess).AnyTimes()
+	h.EXPECT().RecordHistogramValue(gomock.Any(), gomock.Any()).Return(shared.MetricsSuccess).AnyTimes()
+	h.EXPECT().GetAttributeString(shared.AttributeIDRequestProtocol).Return(pkg.UnsafeBufferFromString("HTTP/2"), true).AnyTimes()
+	h.EXPECT().GetAttributeString(shared.AttributeIDSourceAddress).Return(pkg.UnsafeBufferFromString("10.0.0.1:12345"), true).AnyTimes()
+	h.EXPECT().SetMetadata(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	return h
+}
+
+func grpcRequestHeaders(contentType string, extra map[string][]string) shared.HeaderMap {
+	headers := map[string][]string{
+		":authority":   {"example.com"},
+		":method":      {"POST"},
+		":path":        {"/pkg.Service/Method"},
+		"content-type": {contentType},
+	}
+	maps.Copy(headers, extra)
+	return fake.NewFakeHeaderMap(headers)
+}
+
+// Envoy 1.40 and earlier send a module's local reply to a gRPC client with grpc-status 0, so a
+// blocked gRPC call reads as a success unless the reply carries its own grpc-status.
+func Test_GRPCLocalReplyCarriesGrpcStatus(t *testing.T) {
+	// Each case has its own controller, so that a failing case does not abort the others.
+	grpcStatus := func(code string) [][2]string { return [][2]string{{"grpc-status", code}} }
+
+	t.Run("request headers", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		wafPluginFactory := newWAFFactory(t, ctrl, []string{
+			"SecRuleEngine On",
+			`SecRule REQUEST_HEADERS:X-Block-Test "@streq block-me" "id:100001,phase:1,deny,status:403"`,
+			`SecRule REQUEST_HEADERS:X-Block-Test "@streq slow-down" "id:100002,phase:1,deny,status:429"`,
+		}, "FULL")
+
+		tests := []struct {
+			contentType string
+			block       string
+			status      uint32
+			want        [][2]string
+		}{
+			{"application/grpc", "block-me", 403, grpcStatus("7")},
+			{"application/grpc+proto", "block-me", 403, grpcStatus("7")},
+			{"application/grpc", "slow-down", 429, grpcStatus("14")},
+			// Not gRPC for Envoy either: the reply is unchanged.
+			{"application/grpc-web", "block-me", 403, nil},
+			{"application/grpc-web+proto", "block-me", 403, nil},
+			{"application/grpcx", "block-me", 403, nil},
+			{"application/json", "block-me", 403, nil},
+			{"", "block-me", 403, nil},
+		}
+		for _, tt := range tests {
+			t.Run(tt.contentType+" "+tt.block, func(t *testing.T) {
+				pluginHandle := newGRPCTestHandle(gomock.NewController(t))
+				pluginHandle.EXPECT().SendLocalResponse(tt.status, tt.want, nil, "waf_request_headers_blocked")
+
+				plugin := wafPluginFactory.Create(pluginHandle)
+				status := plugin.OnRequestHeaders(grpcRequestHeaders(tt.contentType,
+					map[string][]string{"x-block-test": {tt.block}}), false)
+				require.Equal(t, shared.HeadersStatusStop, status)
+				plugin.OnStreamComplete()
+			})
+		}
+	})
+
+	t.Run("request body over the limit with Reject", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		wafPluginFactory := newWAFFactory(t, ctrl, []string{
+			"SecRuleEngine On",
+			"SecRequestBodyAccess On",
+			"SecRequestBodyLimit 5",
+			"SecRequestBodyLimitAction Reject",
+		}, "FULL")
+
+		pluginHandle := newGRPCTestHandle(ctrl)
+		// Envoy maps 413 to UNKNOWN.
+		pluginHandle.EXPECT().SendLocalResponse(uint32(413), grpcStatus("2"), nil, "waf_request_body_overflow")
+
+		plugin := wafPluginFactory.Create(pluginHandle)
+		require.Equal(t, shared.HeadersStatusStop, plugin.OnRequestHeaders(grpcRequestHeaders("application/grpc", nil), false))
+		bodyStatus := plugin.OnRequestBody(fake.NewFakeBodyBuffer([]byte("hello world")), false)
+		require.Equal(t, shared.BodyStatusStopNoBuffer, bodyStatus)
+		plugin.OnStreamComplete()
+	})
+
+	t.Run("response headers", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		wafPluginFactory := newWAFFactory(t, ctrl, []string{
+			"SecRuleEngine On",
+			`SecRule RESPONSE_HEADERS:X-Leak "@streq yes" "id:100003,phase:3,deny,status:403"`,
+		}, "FULL")
+
+		pluginHandle := newGRPCTestHandle(ctrl)
+		pluginHandle.EXPECT().SendLocalResponse(uint32(403), grpcStatus("7"), nil, "waf_response_headers_blocked")
+
+		plugin := wafPluginFactory.Create(pluginHandle)
+		require.Equal(t, shared.HeadersStatusContinue, plugin.OnRequestHeaders(grpcRequestHeaders("application/grpc", nil), true))
+		status := plugin.OnResponseHeaders(fake.NewFakeHeaderMap(map[string][]string{
+			":status":      {"200"},
+			"content-type": {"application/grpc"},
+			"x-leak":       {"yes"},
+		}), false)
+		require.Equal(t, shared.HeadersStatusStop, status)
+		plugin.OnStreamComplete()
+	})
+
+	t.Run("internal error", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		pluginHandle := newGRPCTestHandle(ctrl)
+		pluginHandle.EXPECT().SendLocalResponse(uint32(500), grpcStatus("2"), nil, "waf_internal_error")
+
+		configHandle := mocks.NewMockHttpFilterConfigHandle(ctrl)
+		configHandle.EXPECT().DefineCounter("waf_tx_total").Return(shared.MetricID(1), shared.MetricsSuccess)
+		configHandle.EXPECT().DefineCounter("waf_tx_blocked", "authority", "phase", "rule_id").Return(shared.MetricID(2), shared.MetricsSuccess)
+		configHandle.EXPECT().DefineHistogram("waf_tx_duration").Return(shared.MetricID(3), shared.MetricsSuccess)
+		configHandle.EXPECT().DefineGauge("waf_tx_active").Return(shared.MetricID(4), shared.MetricsSuccess)
+		p := &wafPlugin{
+			handle:            pluginHandle,
+			metrics:           newMetrics(configHandle, metricsConfig{}),
+			metadataNamespace: defaultMetadataNamespace,
+			isGRPC:            true,
+		}
+		p.blockRequest(nil, ctypes.PhaseRequestBody, "waf_internal_error")
+	})
+}
+
+func Test_HTTPToGRPCStatus(t *testing.T) {
+	// The values of Envoy's Grpc::Utility::httpToGrpcStatus, except 200, which
+	// envoyproxy/envoy#48565 keeps as OK for a module's local reply.
+	for status, want := range map[int]int{
+		200: 0, 400: 13, 401: 16, 403: 7, 404: 12, 429: 14, 502: 14, 503: 14, 504: 14,
+		406: 2, 413: 2, 424: 2, 500: 2,
+	} {
+		assert.Equal(t, want, httpToGRPCStatus(status), "HTTP %d", status)
+	}
+}
+
+func Test_IsGRPCRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers map[string][]string
+		want    bool
+	}{
+		{"grpc", map[string][]string{":path": {"/s/M"}, "content-type": {"application/grpc"}}, true},
+		{"grpc with subtype", map[string][]string{":path": {"/s/M"}, "content-type": {"application/grpc+json"}}, true},
+		{"grpc-web", map[string][]string{":path": {"/s/M"}, "content-type": {"application/grpc-web"}}, false},
+		{"other prefix", map[string][]string{":path": {"/s/M"}, "content-type": {"application/grpcx"}}, false},
+		{"no path", map[string][]string{"content-type": {"application/grpc"}}, false},
+		{"no content-type", map[string][]string{":path": {"/s/M"}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isGRPCRequest(fake.NewFakeHeaderMap(tt.headers)))
+		})
+	}
 }
 
 // A rule matching request body is expected to be blocked when SecRequestBodyAccess is On, but not inspected when it is Off.
@@ -2329,6 +2491,14 @@ func Test_TxReleasedEarlyOnLongLivedStreams(t *testing.T) {
 	switchingProtocols := func() shared.HeaderMap {
 		return fake.NewFakeHeaderMap(map[string][]string{":status": {"101"}, "connection": {"Upgrade"}, "upgrade": {"websocket"}})
 	}
+	sseReq := func(extra map[string][]string) shared.HeaderMap {
+		m := map[string][]string{":authority": {"example.com:8080"}, ":method": {"GET"}, ":path": {"/events"}}
+		maps.Copy(m, extra)
+		return fake.NewFakeHeaderMap(m)
+	}
+	eventStream := func() shared.HeaderMap {
+		return fake.NewFakeHeaderMap(map[string][]string{":status": {"200"}, "content-type": {"text/event-stream"}})
+	}
 	// Times(1) (gomock default): a second emission would fail the test.
 	expectTxMetrics := func(h *mocks.MockHttpFilterHandle) {
 		h.EXPECT().IncrementCounterValue(shared.MetricID(1), uint64(1)).Return(shared.MetricsSuccess)
@@ -2343,6 +2513,8 @@ func Test_TxReleasedEarlyOnLongLivedStreams(t *testing.T) {
 		// then runs the callbacks that follow it, if any, before data starts flowing.
 		then     func(t *testing.T, p *wafPlugin)
 		released bool
+		// mode is the WAF mode, FULL when empty.
+		mode string
 	}{
 		{
 			name:  "upgrade: released after the response headers",
@@ -2368,10 +2540,8 @@ func Test_TxReleasedEarlyOnLongLivedStreams(t *testing.T) {
 			name:  "SSE: released after the response headers",
 			setup: expectTxMetrics, released: true,
 			drive: func(t *testing.T, p *wafPlugin) {
-				req := fake.NewFakeHeaderMap(map[string][]string{":authority": {"example.com:8080"}, ":method": {"GET"}, ":path": {"/events"}})
-				require.Equal(t, shared.HeadersStatusContinue, p.OnRequestHeaders(req, true))
-				resp := fake.NewFakeHeaderMap(map[string][]string{":status": {"200"}, "content-type": {"text/event-stream"}})
-				require.Equal(t, shared.HeadersStatusContinue, p.OnResponseHeaders(resp, false))
+				require.Equal(t, shared.HeadersStatusContinue, p.OnRequestHeaders(sseReq(nil), true))
+				require.Equal(t, shared.HeadersStatusContinue, p.OnResponseHeaders(eventStream(), false))
 			},
 		},
 		{
@@ -2397,6 +2567,54 @@ func Test_TxReleasedEarlyOnLongLivedStreams(t *testing.T) {
 			},
 			drive: func(t *testing.T, p *wafPlugin) {
 				require.Equal(t, shared.HeadersStatusStop, p.OnRequestHeaders(upgradeReq(map[string][]string{"x-block-test": {"block-me"}}), false))
+			},
+		},
+		{
+			// In REQUEST_ONLY mode the analysis is done after the request, and a response is
+			// only known to be SSE from its headers.
+			name:  "SSE in REQUEST_ONLY mode: released after the response headers",
+			mode:  "REQUEST_ONLY",
+			setup: expectTxMetrics, released: true,
+			drive: func(t *testing.T, p *wafPlugin) {
+				require.Equal(t, shared.HeadersStatusContinue, p.OnRequestHeaders(sseReq(nil), true))
+				require.NotNil(t, p.txContext, "the stream is not known to be long-lived before the response headers")
+				require.Equal(t, shared.HeadersStatusContinue, p.OnResponseHeaders(eventStream(), false))
+			},
+		},
+		{
+			// The response headers can arrive before the request body ends. The analysis is then
+			// not done yet, and the stream is released once the request body has been processed.
+			// This relies on isSSE being set before OnResponseHeaders returns in REQUEST_ONLY mode.
+			name:  "SSE in REQUEST_ONLY mode, response headers before the request body ends: released after the body",
+			mode:  "REQUEST_ONLY",
+			setup: expectTxMetrics, released: true,
+			drive: func(t *testing.T, p *wafPlugin) {
+				require.Equal(t, shared.HeadersStatusStop, p.OnRequestHeaders(sseReq(nil), false))
+				require.Equal(t, shared.HeadersStatusContinue, p.OnResponseHeaders(eventStream(), false))
+				require.NotNil(t, p.txContext, "the analysis is not done until the request body has been processed")
+				require.False(t, p.txDone)
+				require.Equal(t, shared.BodyStatusContinue, p.OnRequestBody(fake.NewFakeBodyBuffer([]byte("data")), true))
+			},
+		},
+		{
+			// No transaction metrics are emitted with the rule engine off.
+			name:     "SSE with the rule engine off: released after the response headers",
+			released: true,
+			drive: func(t *testing.T, p *wafPlugin) {
+				require.Equal(t, shared.HeadersStatusContinue, p.OnRequestHeaders(sseReq(map[string][]string{"x-engine-off": {"yes"}}), true))
+				require.NotNil(t, p.txContext, "the stream is not known to be long-lived before the response headers")
+				require.Equal(t, shared.HeadersStatusContinue, p.OnResponseHeaders(eventStream(), false))
+			},
+		},
+		{
+			// A response that is not SSE keeps its transaction until OnStreamComplete.
+			name:  "plain response in REQUEST_ONLY mode: not released early",
+			mode:  "REQUEST_ONLY",
+			setup: expectTxMetrics,
+			drive: func(t *testing.T, p *wafPlugin) {
+				require.Equal(t, shared.HeadersStatusContinue, p.OnRequestHeaders(sseReq(nil), true))
+				plain := fake.NewFakeHeaderMap(map[string][]string{":status": {"200"}, "content-type": {"application/json"}})
+				require.Equal(t, shared.HeadersStatusContinue, p.OnResponseHeaders(plain, false))
 			},
 		},
 	} {
@@ -2431,7 +2649,7 @@ func Test_TxReleasedEarlyOnLongLivedStreams(t *testing.T) {
 				tc.setup(h)
 			}
 
-			p, ok := newWAFFactory(t, ctrl, directives, "FULL").Create(h).(*wafPlugin)
+			p, ok := newWAFFactory(t, ctrl, directives, cmp.Or(tc.mode, "FULL")).Create(h).(*wafPlugin)
 			require.True(t, ok, "failed to cast plugin to wafPlugin")
 
 			tc.drive(t, p)
